@@ -14,7 +14,7 @@ import tempfile
 import contextvars
 from contextlib import suppress
 import qrcode
-from group_clone import clone_group, copy_poll, CloneStopped, PollUnavailable, check_protected_poll, load_quiz_bank
+from group_clone import clone_group, copy_poll, CloneStopped, PollUnavailable, load_quiz_bank
 from telethon import TelegramClient, events, Button, types
 from telethon.sessions import StringSession
 from telethon.errors import (
@@ -41,7 +41,7 @@ except Exception as _e:
     fast_download = None
     FAST_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
-VERSION = "v12.5-owner-qr"
+VERSION = "v12.6-owner-qr"
 os.umask(0o077)
 
 # Telegram moved the "list forum topics" call between API namespaces, and renamed its first
@@ -1132,7 +1132,10 @@ async def prepare_group(group, opts):
     job = S().job
     rules, scope, thumb = opts["rules"], opts["scope"], opts["thumb"]
     do_names = bool(rules) and scope in ("both", "names")
-    if opts.get("native_forward"):
+    supplied_polls = opts.get("quiz_bank", {})
+    if any((job.get("source_protected") or getattr(m, "noforwards", False))
+           and not (job.get("source_creator") or getattr(m, "out", False) or m.id in supplied_polls)
+           for m in group):
         return {"native_forward": True}
     if isinstance(group[0].media, MessageMediaPoll):
         return {"poll": group[0]}
@@ -1257,7 +1260,7 @@ async def send_group(dst, group, prepared, opts):
     extra_tmp = None
     try:
         if prepared.get("native_forward"):
-            topic = opts.get("topic_id")
+            topic = opts.get("destination_topic_id")
             while True:
                 try:
                     sent = await client.forward_messages(dst, group, top_msg_id=topic if topic != 1 else None)
@@ -1284,10 +1287,8 @@ async def send_group(dst, group, prepared, opts):
                     if imported is not None:
                         message = await client.send_file(dst, imported, reply_to=opts.get("reply_to"))
                         return [message], None, None
-                    if protected:
-                        check_protected_poll(source, source_creator=job.get("source_creator"))
                     message, missing = await copy_poll(
-                        client, dst, source, opts.get("group_links"), opts.get("topic_id") if "group_links" in opts else None,
+                        client, dst, source, opts.get("group_links"), opts.get("destination_topic_id"),
                         opts.get("reply_to"), allow_forward=not protected)
                     if missing:
                         job["unresolved"] += 1
@@ -1316,7 +1317,7 @@ async def send_group(dst, group, prepared, opts):
             except FloodWaitError as e:
                 await wait_flood(e)
             except Exception as e:
-                if "group_links" in opts and isinstance(e, ChatForwardsRestrictedError):
+                if isinstance(e, ChatForwardsRestrictedError):
                     record_error(f"source ID {group[0].id}", e)
                     return [], None, extra_tmp
                 # Retry a failed media reference with a fresh upload.
@@ -1497,7 +1498,7 @@ async def process_with_retry(dst, group, opts, prepared=None):
             prepared = None                 # consumed; any retry re-downloads from scratch
         else:
             sent, err = await _download_and_send(dst, group, opts)
-        if "group_links" in opts and sent and (len(sent) != len(group) or not all(sent)):
+        if sent and (len(sent) != len(group) or not all(sent)):
             raise RuntimeError("Telegram returned an incomplete set of destination messages.")
         if sent:
             job["done"] += len(group)
