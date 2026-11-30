@@ -15,7 +15,7 @@ import contextvars
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.errors import (
-    FloodWaitError, SessionPasswordNeededError, PhoneCodeInvalidError,
+    ChatForwardsRestrictedError, FloodWaitError, SessionPasswordNeededError, PhoneCodeInvalidError,
     PhoneCodeExpiredError, PhoneNumberInvalidError, PasswordHashInvalidError,
 )
 from telethon.extensions import markdown as tl_markdown
@@ -1107,9 +1107,12 @@ async def prepare_group(group, opts):
     job = S().job
     rules, scope, thumb = opts["rules"], opts["scope"], opts["thumb"]
     do_names = bool(rules) and scope in ("both", "names")
+    # Telegram polls are standalone messages. Keep the original poll, including
+    # the answer options and server-side quiz key, through both pipeline modes.
+    if isinstance(group[0].media, MessageMediaPoll):
+        return {"poll": group[0]}
     caption_of = make_captioner(opts)
-    media_msgs = [m for m in group
-                  if m.media and not isinstance(m.media, (MessageMediaWebPage, MessageMediaPoll))]
+    media_msgs = [m for m in group if m.media and not isinstance(m.media, MessageMediaWebPage)]
 
     if not media_msgs:
         return {"media_msgs": [], "caps": [caption_of(group[0], True)], "files": None,
@@ -1229,6 +1232,19 @@ async def send_group(dst, group, prepared, opts):
     job = S().job
     extra_tmp = None
     try:
+        poll = prepared.get("poll")
+        if poll is not None:
+            while True:
+                try:
+                    sent = await client.forward_messages(dst, poll)
+                    if not isinstance(getattr(sent, "media", None), MessageMediaPoll):
+                        return False, ValueError("Telegram did not return a native poll"), None
+                    return True, None, None
+                except FloodWaitError as e:
+                    await wait_flood(e)
+                except ChatForwardsRestrictedError as e:
+                    record_error(f"poll {poll.id} (source restricts forwarding)", e)
+                    return False, None, None
         if prepared["text_only"]:
             raw, ents = prepared["caps"][0]
             if not raw.strip():
