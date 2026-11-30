@@ -1,4 +1,5 @@
-telethon
+telethon==1.46.0
 cryptg
 hachoir
 Pillow
+qrcode[pil]>=8,<9
