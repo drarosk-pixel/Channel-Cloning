@@ -12,7 +12,8 @@ import asyncio
 import logging
 import tempfile
 import contextvars
-from telethon import TelegramClient, events, Button
+from group_clone import clone_group, CloneStopped
+from telethon import TelegramClient, events, Button, types
 from telethon.sessions import StringSession
 from telethon.errors import (
     ChatForwardsRestrictedError, FloodWaitError, SessionPasswordNeededError, PhoneCodeInvalidError,
@@ -377,6 +378,7 @@ HELP = (
     "/login - Connect your Telegram account to the bot\n"
     "/logout - Disconnect your account\n"
     "/copy - Copy content from one channel to another (guided)\n"
+    "/group - Clone a group and its topics (source ID or @username)\n"
     "/create - Create multiple private channels (guided)\n"
     "/status - Live progress (with speed) of your current task\n"
     "/speed - Set the delay between messages (e.g. /speed 0.8)\n"
@@ -675,16 +677,22 @@ def render_job():
     job = S().job
     kind, phase = job["kind"], job["phase"]
     if kind is None:
-        return "✅ No task is running. Send /copy or /create to start one."
-    names = {"copy": "Copy", "create": "Channel creation"}
+        return "✅ No task is running. Send /group, /copy or /create to start one."
+    names = {"group": "Group clone", "copy": "Copy", "create": "Channel creation"}
     head = {"running": f"⚙️ {names[kind]} in progress",
             "done": f"✅ {names[kind]} completed",
+            "partial": f"⚠️ {names[kind]} incomplete",
             "stopped": f"⏹ {names[kind]} stopped",
             "error": f"❌ {names[kind]} stopped because of an error"}[phase]
     elapsed = time.time() - job["started"]
     lines = [head]
 
-    if kind == "copy":
+    if kind == "group":
+        lines.extend([job["src"], job["dst"], job["stage"]])
+        lines.append(f"Copied: {job['done']} | Skipped: {job['skipped']} | Failed: {job['failed']}")
+        if job["unresolved"]:
+            lines.append(f"Messages with unresolved links: {job['unresolved']}")
+    elif kind == "copy":
         processed = done_count(job)
         total_c = job.get("total_msgs") or 0
         if total_c:
@@ -999,6 +1007,8 @@ def make_captioner(opts):
     do_text = bool(rules) and scope in ("both", "text")
 
     def caption_of(m, add_foot):
+        if "captions" in opts:
+            return opts["captions"][m.id]
         raw = m.raw_text or ""
         ents = list(m.entities or [])
         if do_text:
@@ -1022,6 +1032,9 @@ async def download_one(client, m, tmp, idx, names, dcb):
     if USE_FAST_DL and fast_download is not None and is_doc(m) and size >= FAST_MIN:
         job["dl_mode"] = "fast"
         fname = names.get(m.id) or (getattr(m.file, "name", None) or f"file_{m.id}")
+        fname = os.path.basename(fname.replace("\\", "/"))
+        if fname in ("", ".", ".."):
+            fname = f"file_{m.id}"
         path = os.path.join(sub, fname)
         doc = m.document
         # once one reference has gone stale, the rest of that batch is stale too, so refresh
@@ -1109,6 +1122,9 @@ async def prepare_group(group, opts):
     do_names = bool(rules) and scope in ("both", "names")
     # Telegram polls are standalone messages. Keep the original poll, including
     # the answer options and server-side quiz key, through both pipeline modes.
+    if opts.get("source_protected") or ("destination_topic_id" in opts and any(
+            getattr(m, "noforwards", False) for m in group)):
+        return {"forward_batch": True}
     if isinstance(group[0].media, MessageMediaPoll):
         return {"poll": group[0]}
     caption_of = make_captioner(opts)
@@ -1167,6 +1183,7 @@ async def do_upload(client, dst, prepared, opts):
     thumb = opts["thumb"]
     job = S().job
     ucb = xfer_cb("ul")
+    reply_to = opts.get("reply_to")
     if len(files) == 1:
         raw, ents = caps[0]
         m0, f0 = media_msgs[0], files[0]
@@ -1187,10 +1204,10 @@ async def do_upload(client, dst, prepared, opts):
                     with open(f0, "rb") as fh:
                         input_file = await fast_upload(client, fh, progress_callback=ucb)
                     attrs, mime = doc_attrs(m0, f0)
-                    await client.send_file(dst, input_file, caption=raw, attributes=attrs,
+                    message = await client.send_file(dst, input_file, reply_to=reply_to, caption=raw, attributes=attrs,
                                            mime_type=mime, **ent_kw(ents), **thumb_kw)
                     job["fast_note"] = ""
-                    return
+                    return [message]
                 except FloodWaitError:
                     raise
                 except Exception as e:
@@ -1204,8 +1221,9 @@ async def do_upload(client, dst, prepared, opts):
                 print(f"Message {m0.id}: {job['fast_note']}", flush=True)
             job["ul_mode"] = "normal"
             extra = {"supports_streaming": True} if isinstance(f0, str) else {}
-            await client.send_file(dst, f0, caption=raw, progress_callback=ucb,
+            message = await client.send_file(dst, f0, reply_to=reply_to, caption=raw, progress_callback=ucb,
                                    **ent_kw(ents), **thumb_kw, **extra)
+            return [message]
         finally:
             if own_thumb and os.path.exists(own_thumb):
                 try:
@@ -1217,13 +1235,16 @@ async def do_upload(client, dst, prepared, opts):
         streaming = any(isinstance(f, str) for f in files)
         extra = {"supports_streaming": True} if streaming else {}
         any_ents = any(e for _, e in caps)
-        if any_ents:
+        if "captions" in opts:
+            cap_list = [r for r, _ in caps]
+            kw = {"formatting_entities": [e or [] for _, e in caps], "parse_mode": None}
+        elif any_ents:
             cap_list = [tl_markdown.unparse(r, e) if e else r for r, e in caps]
             kw = {}
         else:
             cap_list = [r for r, _ in caps]
             kw = {"parse_mode": None}
-        await client.send_file(dst, files, caption=cap_list, progress_callback=ucb, **kw, **extra)
+        return await client.send_file(dst, files, caption=cap_list, reply_to=reply_to, progress_callback=ucb, **kw, **extra)
 
 
 async def send_group(dst, group, prepared, opts):
@@ -1232,18 +1253,22 @@ async def send_group(dst, group, prepared, opts):
     job = S().job
     extra_tmp = None
     try:
-        poll = prepared.get("poll")
-        if poll is not None:
+        if prepared.get("poll") or prepared.get("forward_batch"):
+            topic = opts.get("destination_topic_id")
             while True:
                 try:
-                    sent = await client.forward_messages(dst, poll)
-                    if not isinstance(getattr(sent, "media", None), MessageMediaPoll):
+                    sent = await client.forward_messages(dst, group, top_msg_id=topic if topic != 1 else None)
+                    if len(sent) != len(group) or not all(sent):
+                        return False, ValueError("Telegram returned incomplete forward results"), None
+                    if any(isinstance(m.media, MessageMediaPoll) and not isinstance(new.media, MessageMediaPoll)
+                           for m, new in zip(group, sent)):
                         return False, ValueError("Telegram did not return a native poll"), None
-                    return True, None, None
+                    return sent, None, None
                 except FloodWaitError as e:
                     await wait_flood(e)
                 except ChatForwardsRestrictedError as e:
-                    record_error(f"poll {poll.id} (source restricts forwarding)", e)
+                    ids = ", ".join(str(m.id) for m in group)
+                    record_error(f"source IDs {ids} (forwarding restricted)", e)
                     return False, None, None
         if prepared["text_only"]:
             raw, ents = prepared["caps"][0]
@@ -1251,17 +1276,21 @@ async def send_group(dst, group, prepared, opts):
                 return False, None, None
             while True:
                 try:
-                    await client.send_message(dst, raw, link_preview=False, **ent_kw(ents))
-                    return True, None, None
+                    message = await client.send_message(dst, raw, reply_to=opts.get("reply_to"),
+                                                        link_preview=False, **ent_kw(ents))
+                    return [message], None, None
                 except FloodWaitError as e:
                     await wait_flood(e)
         while True:
             try:
-                await run_transfer(lambda: do_upload(client, dst, prepared, opts), "ul")
-                return True, None, extra_tmp
+                sent = await run_transfer(lambda: do_upload(client, dst, prepared, opts), "ul")
+                return sent, None, extra_tmp
             except FloodWaitError as e:
                 await wait_flood(e)
             except Exception as e:
+                if "destination_topic_id" in opts and isinstance(e, ChatForwardsRestrictedError):
+                    record_error(f"source ID {group[0].id}", e)
+                    return False, None, extra_tmp
                 # direct server-side copy failed (restricted source): download + re-upload once
                 if not prepared["reupload"] and not job.get("force_dl"):
                     job["force_dl"] = True
@@ -1276,7 +1305,7 @@ async def send_group(dst, group, prepared, opts):
         reset_dir("ul")
 
 
-async def list_topics(client, ent):
+async def list_topics(client, ent, details=False):
     """Topics of a forum group, bottom of the list first (the order you see them from the
     bottom in Telegram). Returns None when the source is a plain channel, so those copy
     exactly as before."""
@@ -1296,18 +1325,20 @@ async def list_topics(client, ent):
             if getattr(t, "title", None) and t.id not in seen:
                 seen.add(t.id)
                 found.append(t)
-        if len(raw) < 100:
+        if (not details and len(raw) < 100) or (details and len(seen) >= getattr(res, "count", float("inf"))):
             break
         last = raw[-1]
-        if last.id == offset_topic:       # no progress, stop instead of looping forever
+        if last.id == offset_topic:
+            if details and len(seen) < (getattr(res, "count", 0) or 0):
+                raise BadInput("Telegram could not return the complete topic list.")
             break
         offset_topic = last.id
         offset_id = getattr(last, "top_message", 0) or 0
         dates = {m.id: m.date for m in (getattr(res, "messages", None) or [])
                  if getattr(m, "id", None)}
-        offset_date = dates.get(offset_id) or offset_date
+        offset_date = (getattr(last, "date", None) if getattr(res, "order_by_create_date", False) else dates.get(offset_id)) or offset_date
     found.reverse()        # Telegram lists most recent activity first; we want bottom upwards
-    return [(t.id, t.title) for t in found]
+    return found if details else [(t.id, t.title) for t in found]
 
 
 async def ask_topic_start(name, seg_key):
@@ -1380,30 +1411,23 @@ def clean_tmp(prepared):
 
 
 async def _send_prepared(dst, group, prepared, opts):
-    """Send an already-downloaded group. Returns (status, bytes, error)."""
+    """Return destination messages and any transfer error, cleaning temporary files."""
     try:
         sent, err, extra_tmp = await send_group(dst, group, prepared, opts)
+        if extra_tmp:
+            shutil.rmtree(extra_tmp, ignore_errors=True)
+        return sent, err
     except Exception as e:
+        return None, e
+    finally:
         clean_tmp(prepared)
-        return "fail", 0, e
-    clean_tmp(prepared)
-    if extra_tmp:
-        shutil.rmtree(extra_tmp, ignore_errors=True)
-    if err is not None:
-        return "fail", 0, err
-    if sent:
-        return "done", group_bytes(group), None
-    return "skip", 0, None
 
 
 async def _download_and_send(dst, group, opts):
-    """Download then send a group. Returns (status, bytes, error)."""
     try:
         prepared = await prepare_group(group, opts)
     except Exception as e:
-        return "fail", 0, e
-    if isinstance(prepared, dict) and "__error__" in prepared:
-        return "fail", 0, prepared["__error__"]
+        return None, e
     return await _send_prepared(dst, group, prepared, opts)
 
 
@@ -1441,15 +1465,17 @@ async def process_with_retry(dst, group, opts, prepared=None):
     last_id = group[-1].id
     while True:
         if prepared is not None:
-            status, nbytes, err = await _send_prepared(dst, group, prepared, opts)
+            sent, err = await _send_prepared(dst, group, prepared, opts)
             prepared = None                 # consumed; any retry re-downloads from scratch
         else:
-            status, nbytes, err = await _download_and_send(dst, group, opts)
-        if status == "done":
+            sent, err = await _download_and_send(dst, group, opts)
+        if sent and (len(sent) != len(group) or not all(sent)):
+            raise RuntimeError("Telegram returned an incomplete set of destination messages.")
+        if sent:
             job["done"] += len(group)
-            job["bytes_done"] += nbytes
-            return
-        if status == "skip":
+            job["bytes_done"] += group_bytes(group)
+            return sent
+        if err is None:
             job["skipped"] += len(group)
             return
         # failure — record it and ask the user (no automatic skipping)
@@ -2486,7 +2512,7 @@ async def cmd_status(arg):
     elif sess.conv["kind"]:
         await say("📝 A request is in progress. Please continue with the last question, or send /stop to discard it.")
     else:
-        await say("✅ No task is running. Send /copy or /create to start one.")
+        await say("✅ No task is running. Send /group, /copy or /create to start one.")
 
 
 async def cmd_errors(arg):
@@ -2514,7 +2540,7 @@ async def cmd_stop(arg):
         await say("🛑 Stopping after the current item…")
     elif sess.conv["kind"]:
         sess.reset_conv()
-        await say("Cancelled. Send /copy or /create whenever you're ready.")
+        await say("Cancelled. Send /group, /copy or /create whenever you're ready.")
     else:
         await say("There is nothing to stop right now.")
 
@@ -2557,6 +2583,58 @@ async def cmd_copy(arg):
     await copy_next()
 
 
+async def run_group(src):
+    job = S().job
+    try:
+        opts = build_opts(S().conv)
+        opts["source_protected"] = bool(getattr(src, "noforwards", False))
+        await clone_group(S().client, src, list_topics, job, say, record_error,
+                          wait_flood, process_with_retry, opts)
+        job["phase"] = "partial" if job["failed"] or job["skipped"] else "done"
+        job["stage"] = "Finished"
+    except CloneStopped:
+        job["phase"] = "stopped"
+    except Exception as e:
+        record_error("group clone", e)
+        job["phase"] = "error"
+    finally:
+        result = render_job()
+        job["running"] = False
+        await say(result, parse_mode=None)
+
+
+async def group_source(token):
+    sess = S()
+    try:
+        ref = int(token) if re.fullmatch(r"-[1-9]\d*", token) else check_ref(token, "Source")
+        src = await resolve(ref, "Source group")
+        if not (getattr(src, "megagroup", False) or isinstance(src, types.Chat)):
+            raise BadInput("Please choose a group or forum supergroup.")
+    except BadInput as e:
+        await say(str(e), parse_mode=None)
+        return
+    if sess.job["running"] or sess.conv["step"] != "group_src":
+        return
+    sess.reset_conv()
+    sess.reset_job()
+    sess.job.update(kind="group", phase="running", running=True, started=time.time(),
+                    stage="Cloning group", src=src.title, delay=get_delay(), unresolved=0)
+    asyncio.create_task(_run_in_session(sess, run_group(src)))
+
+
+async def cmd_group(arg):
+    sess = S()
+    if sess.job["running"]:
+        return await say("A task is running. Use /status or /stop.")
+    if not await require_login(sess):
+        return
+    sess.reset_conv()
+    sess.conv.update(kind="group", step="group_src")
+    if arg:
+        return await group_source(arg)
+    await say("Send the source group's @username or numeric ID. I'll create a new private group from it.")
+
+
 async def cmd_create(arg):
     sess = S()
     if sess.job["running"]:
@@ -2582,7 +2660,7 @@ async def cmd_create(arg):
 
 COMMANDS = {
     "/start": cmd_start, "/help": cmd_help, "/login": cmd_login, "/logout": cmd_logout,
-    "/copy": cmd_copy, "/create": cmd_create, "/status": cmd_status, "/errors": cmd_errors,
+    "/group": cmd_group, "/copy": cmd_copy, "/create": cmd_create, "/status": cmd_status, "/errors": cmd_errors,
     "/speed": cmd_speed, "/stop": cmd_stop, "/cancel": cmd_stop, "/ping": cmd_ping, "/about": cmd_about,
 }
 
@@ -2602,7 +2680,9 @@ async def handle_text(event, text):
     step = conv["step"]
     fwd = fwd_channel_id(event.message)
 
-    if step == "login_phone":
+    if step == "group_src":
+        await group_source(str(fwd) if fwd else text)
+    elif step == "login_phone":
         await login_phone(text)
     elif step == "login_code":
         await login_code(text)
@@ -2787,7 +2867,7 @@ async def on_button(event):
         elif data == "cancel":
             await event.answer()
             sess.reset_conv()
-            await event.edit("Cancelled. Send /copy or /create whenever you're ready.")
+            await event.edit("Cancelled. Send /group, /copy or /create whenever you're ready.")
         elif data == "src:last" and step == "src":
             last = get_setting("last_src")
             if not last:
@@ -2963,6 +3043,7 @@ async def _set_command_menu():
                 BotCommand("start", "Welcome message"),
                 BotCommand("login", "Connect your Telegram account"),
                 BotCommand("logout", "Disconnect your account"),
+                BotCommand("group", "Clone a group with matching topics"),
                 BotCommand("copy", "Copy a channel (guided)"),
                 BotCommand("create", "Create multiple channels"),
                 BotCommand("status", "Live progress"),

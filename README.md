@@ -73,10 +73,14 @@ Logging in lets the bot act on your behalf, so only use a bot you trust.
 
 ## Commands
 
-`/login`, `/logout`, `/copy`, `/create`, `/status`, `/errors`, `/stop`,
+`/login`, `/logout`, `/copy`, `/group`, `/create`, `/status`, `/errors`, `/stop`,
 `/ping`, `/about`, `/help`.
 
 Shortcuts: `/copy <source> <destination> [message id]` and `/create <name> <number>`.
+
+## Clone a group
+
+Send `/group`, then the source group ID or @username. The bot creates a private group with the source title and recreates its forum topics. It uses the `/copy` transfer functions to send messages and albums to their matching topics. Eligible polls and quizzes retain their clickable options and Telegram grading. Messages Telegram refuses to forward are listed in `/errors`. `/status` shows copied, skipped and failed counts.
 
 ## Privacy note
 
