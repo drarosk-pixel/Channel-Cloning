@@ -1,0 +1,24 @@
+[Unit]
+Description=Owner-only Telegram Quiz Cloning bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=quiz-cloning-owner
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/quiz-cloning-owner
+EnvironmentFile=/etc/quiz-cloning-owner/worker.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/quiz-cloning-owner/current/venv/bin/python /opt/quiz-cloning-owner/current/bot.py
+Restart=always
+RestartSec=20
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
