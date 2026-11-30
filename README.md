@@ -90,7 +90,8 @@ functions as `/copy`, including its download/re-upload fallback and speed settin
 Both commands forward eligible native polls and quizzes, including all options
 and Telegram grading. The group command routes each to its matching new topic.
 When link rewriting requires a new quiz, the account needs a visible answer key.
-Protected third-party items are skipped and listed in /errors. Any skips leave
+For protected third-party items, /group requests a native Telegram forward to the
+matching topic. Telegram forwarding denials are skipped and listed in /errors. Any skips leave
 the group clone marked incomplete. Use
 `/status`, `/errors` and `/stop` during a clone.
 

@@ -41,7 +41,7 @@ except Exception as _e:
     fast_download = None
     FAST_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
-VERSION = "v12.4-owner-qr"
+VERSION = "v12.5-owner-qr"
 os.umask(0o077)
 
 # Telegram moved the "list forum topics" call between API namespaces, and renamed its first
@@ -1132,6 +1132,8 @@ async def prepare_group(group, opts):
     job = S().job
     rules, scope, thumb = opts["rules"], opts["scope"], opts["thumb"]
     do_names = bool(rules) and scope in ("both", "names")
+    if opts.get("native_forward"):
+        return {"native_forward": True}
     if isinstance(group[0].media, MessageMediaPoll):
         return {"poll": group[0]}
     caption_of = make_captioner(opts)
@@ -1254,6 +1256,25 @@ async def send_group(dst, group, prepared, opts):
     job = S().job
     extra_tmp = None
     try:
+        if prepared.get("native_forward"):
+            topic = opts.get("topic_id")
+            while True:
+                try:
+                    sent = await client.forward_messages(dst, group, top_msg_id=topic if topic != 1 else None)
+                except FloodWaitError as exc:
+                    await wait_flood(exc)
+                    continue
+                except ChatForwardsRestrictedError as exc:
+                    ids = ", ".join(str(msg.id) for msg in group)
+                    record_error(f"source IDs {ids}", exc)
+                    job["unavailable_polls"] = job.get("unavailable_polls", 0) + sum(
+                        isinstance(msg.media, MessageMediaPoll) for msg in group)
+                    return [], None, None
+                if any(isinstance(src.media, MessageMediaPoll)
+                       and not isinstance(getattr(new, "media", None), MessageMediaPoll)
+                       for src, new in zip(group, sent)):
+                    raise ValueError("Telegram returned a forwarded message without its poll.")
+                return sent, None, None
         source = prepared.get("poll")
         if source is not None:
             protected = job.get("source_protected", False) or bool(getattr(source, "noforwards", False))

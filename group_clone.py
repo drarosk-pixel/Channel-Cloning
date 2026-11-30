@@ -296,17 +296,10 @@ async def clone_group(client, src, topics_fn, job, notice, error, flood, transfe
             raise CloneStopped()
         first = batch[0]
         job['cur_id'] = first.id
-        # A user-supplied quiz can occupy its original position in the new topic.
-        # Skip protected third-party items before preparing files or captions.
-        blocked = [m for m in batch if (protected or getattr(m, 'noforwards', False))
-                   and not (getattr(src, 'creator', False) or getattr(m, 'out', False) or m.id in bank)]
-        if blocked:
-            job['skipped'] += len(batch)
-            job['unavailable_polls'] = job.get('unavailable_polls', 0) + sum(
-                isinstance(m.media, types.MessageMediaPoll) for m in blocked)
-            error(f"source IDs {', '.join(str(m.id) for m in batch)}",
-                  ValueError("Source restricts copying this item or album."))
-            continue
+        native_forward = any(
+            (protected or getattr(m, 'noforwards', False))
+            and not (getattr(src, 'creator', False) or getattr(m, 'out', False) or m.id in bank)
+            for m in batch)
         header = first.reply_to
         root = None
         if forum and getattr(header, 'forum_topic', False):
@@ -319,7 +312,7 @@ async def clone_group(client, src, topics_fn, job, notice, error, flood, transfe
         try:
             if root and root not in topic_ids:
                 raise ValueError(f'Source topic {root} is unavailable')
-            opts = dict(options, group_links=links, topic_id=target, reply_to=reply,
+            opts = dict(options, group_links=links, topic_id=target, reply_to=reply, native_forward=native_forward,
                         captions={m.id: r[:2] for m, r in zip(batch, rewritten)})
             sent = await transfer(dst, batch, opts)
             if job['stop']:
@@ -328,9 +321,11 @@ async def clone_group(client, src, topics_fn, job, notice, error, flood, transfe
                 continue
             for m, new, original, initial in zip(batch, sent, originals, rewritten):
                 links.ids[m.id] = new.id
-                if initial[2] and not isinstance(m.media, types.MessageMediaPoll):
-                    job['unresolved'] += 1
-                    pending.append((new.id, original, initial[:2]))
+                if not isinstance(m.media, types.MessageMediaPoll):
+                    before = (new.message or '', new.entities or []) if native_forward else initial[:2]
+                    if initial[2] or before != initial[:2]:
+                        job['unresolved'] += 1
+                        pending.append((new.id, original, before))
         except (CloneStopped, PollUnavailable):
             raise
         except Exception as exc:
